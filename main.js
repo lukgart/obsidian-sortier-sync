@@ -1,15 +1,19 @@
 'use strict'
 /*
- * Sortier-Sync: gleicht die Reihenfolge aus dem Plugin "Flexplorer" zwischen Geräten ab.
+ * Sortier-Sync: gleicht die Reihenfolge aus "Flexplorer" und die Icons aus "Iconize" zwischen
+ * Geräten ab.
  *
  * Jedes Gerät schreibt nur seine EIGENE Datei <Git-Ordner>/.sortierung/<gerät>.json, deshalb
  * kann Git hier nie einen Konflikt melden. Gelesen werden die Dateien aller Geräte; pro Ordner
- * gilt der Eintrag mit dem neuesten Zeitstempel.
+ * (Reihenfolge) und pro Pfad (Icon) gilt der Eintrag mit dem neuesten Zeitstempel.
  */
 const { Notice, Platform, Plugin, PluginSettingTab, Setting, TFolder } = require('obsidian')
 
 const SYNC_DIR = '.sortierung'
 const FORMAT = 1
+// Icons, die schon vor dem ersten Abgleich da waren: werden geteilt, verlieren aber gegen jede
+// echte Änderung
+const SEED_T = 1
 const POLL_MS = Platform.isMobile ? 5000 : 3000
 
 // macOS, iOS und Windows können Umlaute verschieden kodieren
@@ -43,11 +47,11 @@ function mergeOrder(wanted, local, placement) {
 
 const isNewer = (a, b) => !b || a.t > b.t || (a.t === b.t && a.device > b.device)
 
-/** Neuester Eintrag je Ordner über alle Gerätedateien. */
-function pickWinners(files) {
+/** Neuester Eintrag je Pfad über alle Gerätedateien; `section` ist 'folders' oder 'icons'. */
+function pickWinners(files, section) {
 	const winners = new Map()
 	for (const [device, data] of files) {
-		for (const [rel, e] of Object.entries(data.folders)) {
+		for (const [rel, e] of Object.entries(data[section])) {
 			const entry = { ...e, device }
 			if (isNewer(entry, winners.get(rel))) winners.set(rel, entry)
 		}
@@ -61,13 +65,30 @@ function parseFile(text) {
 	for (const e of Object.values(data.folders)) {
 		if (typeof e?.t !== 'number' || !Array.isArray(e.order)) throw new Error('Eintrag')
 	}
+	data.icons ??= {} // Dateien von Version 1.0.0 kennen noch keine Icons
+	for (const e of Object.values(data.icons)) {
+		if (typeof e?.t !== 'number' || !(e.icon === null || isIconName(e.icon))) throw new Error('Icon')
+	}
 	return data
 }
 
-/** Eine Zeile je Ordner, damit Git kleine Änderungen auch klein speichert. */
-function formatFile(folders) {
-	const lines = Object.keys(folders).sort().map(k => `${JSON.stringify(k)}: ${JSON.stringify(folders[k])}`)
-	return `{\n"format": ${FORMAT},\n"folders": {\n${lines.join(',\n')}\n}\n}\n`
+// Iconize setzt den Namen notfalls als HTML ein, deshalb hier keine HTML-Zeichen zulassen
+const isIconName = s => typeof s === 'string' && /^[^<>&"']{1,100}$/.test(s)
+
+/** Iconize speichert entweder nur den Namen oder { iconName, iconColor }. */
+function readIcon(value) {
+	const icon = typeof value === 'object' ? value?.iconName : value
+	if (!isIconName(icon)) return null
+	const color = typeof value === 'object' && isIconName(value.iconColor) ? value.iconColor : null
+	return { icon, color }
+}
+
+const sameIcon = (a, b) => a?.icon === b?.icon && (a?.color ?? null) === (b?.color ?? null)
+
+/** Eine Zeile je Eintrag, damit Git kleine Änderungen auch klein speichert. */
+function formatFile({ folders, icons }) {
+	const section = o => Object.keys(o).sort().map(k => `${JSON.stringify(k)}: ${JSON.stringify(o[k])}`).join(',\n')
+	return `{\n"format": ${FORMAT},\n"folders": {\n${section(folders)}\n},\n"icons": {\n${section(icons)}\n}\n}\n`
 }
 
 class SortierSync extends Plugin {
@@ -78,6 +99,11 @@ class SortierSync extends Plugin {
 		this.applied = new Map() // Ordnerpfad -> Kennung des übernommenen Eintrags
 		this.renamed = new Set()
 		this.flexplorer = null
+		this.iconize = null
+		this.iconStart = true
+		this.iconSnapshots = new Map() // Pfad -> zuletzt gesehenes Icon
+		this.iconApplied = new Map() // Pfad -> Kennung des übernommenen Eintrags
+		this.deleted = new Set()
 		this.unsaved = false
 		this.running = null
 		this.status = 'Startet …'
@@ -85,13 +111,14 @@ class SortierSync extends Plugin {
 		this.device = this.loadDeviceId()
 
 		this.addSettingTab(new SyncSettingTab(this.app, this))
-		this.addCommand({ id: 'jetzt-abgleichen', name: 'Reihenfolge jetzt abgleichen', callback: () => void this.tick() })
+		this.addCommand({ id: 'jetzt-abgleichen', name: 'Reihenfolge und Icons jetzt abgleichen', callback: () => void this.tick() })
 
 		this.app.workspace.onLayoutReady(() => {
 			this.registerEvent(this.app.vault.on('rename', (item, oldPath) => {
 				if (!(item instanceof TFolder)) return
 				if (this.snapshots.delete(oldPath)) this.renamed.add(item.path)
 			}))
+			this.registerEvent(this.app.vault.on('delete', item => this.deleted.add(item.path)))
 			this.registerInterval(window.setInterval(() => {
 				if (!document.hidden) void this.tick()
 			}, POLL_MS))
@@ -114,12 +141,12 @@ class SortierSync extends Plugin {
 
 	get dir() { return join(this.base, SYNC_DIR) }
 
+	/** Liefert { fp, text }; fp ist null, wenn die Reihenfolge nicht abgeglichen werden kann. */
 	getFlexplorer() {
 		const fp = this.app.plugins.plugins.flexplorer
-		if (!fp) { this.status = 'Flexplorer ist nicht eingeschaltet.'; return null }
+		if (!fp) return { fp: null, text: 'Reihenfolge: Flexplorer ist nicht eingeschaltet.' }
 		if (!fp.settings?.items || typeof fp.saveSettings !== 'function' || typeof fp.sortExplorer !== 'function') {
-			this.status = 'Diese Flexplorer-Version wird nicht unterstützt. Es wird nichts abgeglichen.'
-			return null
+			return { fp: null, text: 'Reihenfolge: Diese Flexplorer-Version wird nicht unterstützt.' }
 		}
 		if (fp !== this.flexplorer) {
 			// neu gestartet oder neu installiert: das ist keine Umsortierung durch den Nutzer
@@ -127,7 +154,24 @@ class SortierSync extends Plugin {
 			this.snapshots.clear()
 			this.applied.clear()
 		}
-		return fp
+		return { fp, text: 'Reihenfolge: aktiv.' }
+	}
+
+	/** Liefert { iz, text }; iz ist null, wenn Icons nicht abgeglichen werden können. */
+	getIconize() {
+		const iz = this.app.plugins.plugins['obsidian-icon-folder']
+		if (!iz) return { iz: null, text: 'Icons: Iconize ist nicht eingeschaltet.' }
+		if (typeof iz.getData !== 'function' || typeof iz.saveIconFolderData !== 'function' || !iz.api?.util?.dom?.createIconNode) {
+			return { iz: null, text: 'Icons: Diese Iconize-Version wird nicht unterstützt.' }
+		}
+		if (!iz.getData()?.settings) return { iz: null, text: 'Icons: Iconize lädt noch.' }
+		if (iz !== this.iconize) {
+			this.iconize = iz
+			this.iconStart = true
+			this.iconSnapshots.clear()
+			this.iconApplied.clear()
+		}
+		return { iz, text: 'Icons: aktiv.' }
 	}
 
 	/** Sucht den Ordner, den Git abgleicht: die Vault-Wurzel oder ein Ordner direkt darunter. */
@@ -161,23 +205,43 @@ class SortierSync extends Plugin {
 		return this.running
 	}
 
+	winners(section) {
+		return pickWinners([...this.files].map(([device, f]) => [device, f.data]), section)
+	}
+
 	async sync() {
-		const fp = this.getFlexplorer()
-		if (!fp || !(await this.findBase())) return
+		const { fp, text: orderText } = this.getFlexplorer()
+		const { iz, text: iconText } = this.getIconize()
+		if (!(await this.findBase())) return
 		await this.readFiles()
 
-		// ab hier ohne await bis zum Speichern, damit sich die Reihenfolge nicht zwischendurch ändert
-		const winners = pickWinners([...this.files].map(([device, f]) => [device, f.data]))
-		const recorded = this.recordLocalChanges(fp, winners)
-		const changed = this.applyWinners(fp, winners)
+		// ab hier ohne await bis zum Speichern, damit sich nichts zwischendurch ändert
+		const orders = this.winners('folders')
+		const icons = this.winners('icons')
+		let changed = this.unsaved
+		let ordersChanged = false
+		let iconsChanged = false
+		if (fp) {
+			this.recordLocalChanges(fp, orders)
+			ordersChanged = this.applyWinners(fp, orders)
+		}
+		if (iz) {
+			this.recordLocalIcons(iz, icons)
+			iconsChanged = this.applyIcons(iz, icons)
+			this.showIcons(iz)
+		}
+		this.deleted.clear()
+		changed ||= this.unsaved || ordersChanged || iconsChanged
 
-		if (this.unsaved) await this.writeOwnFile(winners)
-		if (changed) {
+		if (this.unsaved) await this.writeOwnFile(orders, icons)
+		if (ordersChanged) {
 			await fp.saveSettings()
 			try { fp.sortExplorer() } catch { /* Dateiliste ist gerade nicht geöffnet */ }
 		}
-		if (recorded || changed) this.lastChange = new Date()
-		this.status = winners.size ? 'Aktiv.' : 'Aktiv, aber es gibt noch keine gemeinsame Reihenfolge.'
+		if (iconsChanged) await iz.saveIconFolderData()
+		if (changed) this.lastChange = new Date()
+		this.status = `${orderText} ${iconText}`
+			+ (orders.size || icons.size ? '' : ' Es gibt noch keinen gemeinsamen Stand.')
 	}
 
 	async readFiles() {
@@ -210,9 +274,17 @@ class SortierSync extends Plugin {
 		return { order: [...(s.customOrder ?? [])], sort: s.sortOrder ?? null, foldersFirst: s.foldersFirst ?? null }
 	}
 
+	/** Sofort merken, damit eine Änderung auch einen Schreibfehler übersteht. */
+	remember(section, rel, entry) {
+		if (!this.files.has(this.device)) {
+			this.files.set(this.device, { data: { format: FORMAT, folders: {}, icons: {} } })
+		}
+		this.files.get(this.device).data[section][rel] = entry
+		this.unsaved = true
+	}
+
 	recordLocalChanges(fp, winners) {
 		const placement = fp.settings.newItemPlacement
-		let recorded = false
 		for (const [path, settings] of Object.entries(fp.settings.items)) {
 			if (!settings.customOrder) continue
 			const rel = this.toRel(path)
@@ -227,12 +299,8 @@ class SortierSync extends Plugin {
 					|| !isAutomatic(prev.order, cur.order, placement)
 				: this.renamed.has(path)
 			this.renamed.delete(path)
-			if (!byUser) continue
-
-			this.record(path, rel, cur, winners)
-			recorded = true
+			if (byUser) this.record(path, rel, cur, winners)
 		}
-		return recorded
 	}
 
 	record(path, rel, state, winners) {
@@ -246,10 +314,7 @@ class SortierSync extends Plugin {
 		if (state.sort) entry.sort = state.sort
 		if (state.foldersFirst !== null) entry.foldersFirst = state.foldersFirst
 		winners.set(rel, { ...entry, device: this.device })
-		// sofort merken, damit die Änderung auch einen Schreibfehler übersteht
-		if (!this.files.has(this.device)) this.files.set(this.device, { data: { format: FORMAT, folders: {} } })
-		this.files.get(this.device).data.folders[rel] = entry
-		this.unsaved = true
+		this.remember('folders', rel, entry)
 		this.applied.set(path, `${entry.t}|${this.device}`)
 	}
 
@@ -283,38 +348,146 @@ class SortierSync extends Plugin {
 		return changed
 	}
 
-	async writeOwnFile(winners) {
-		const adapter = this.app.vault.adapter
-		const folders = {}
-		for (const [rel, { device, ...entry }] of winners) if (device === this.device) folders[rel] = entry
-		const path = `${this.dir}/${this.device}.json`
-		if (!(await adapter.exists(this.dir))) await adapter.mkdir(this.dir)
-		await adapter.write(path, formatFile(folders))
-		this.unsaved = false
-		const stat = await adapter.stat(path)
-		this.files.set(this.device, { mtime: stat.mtime, size: stat.size, data: { format: FORMAT, folders } })
+	recordIcon(path, rel, icon, winners, t = Math.max(Date.now(), (winners.get(rel)?.t ?? 0) + 1)) {
+		const entry = { t, icon: icon?.icon ?? null }
+		if (icon?.color) entry.color = icon.color
+		winners.set(rel, { ...entry, device: this.device })
+		this.remember('icons', rel, entry)
+		this.iconApplied.set(path, `${t}|${this.device}`)
 	}
 
-	/** Macht die Reihenfolge dieses Geräts zum gemeinsamen Stand aller Geräte. */
+	/** Icons aus Iconize, deren Datei oder Ordner im Git-Ordner liegt und noch existiert. */
+	localIcons(iz) {
+		const found = new Map()
+		for (const [path, value] of Object.entries(iz.getData())) {
+			if (path === 'settings' || path === 'migrated') continue
+			const icon = readIcon(value)
+			const rel = this.toRel(path)
+			if (icon && rel !== null && this.app.vault.getAbstractFileByPath(path)) found.set(path, { rel, icon })
+		}
+		return found
+	}
+
+	recordLocalIcons(iz, winners) {
+		const first = this.iconStart
+		this.iconStart = false
+		const local = this.localIcons(iz)
+		for (const [path, { rel, icon }] of local) {
+			if (first) {
+				// beim Start zählt der gemeinsame Stand; nur bisher Unbekanntes wird beigesteuert
+				if (!winners.has(rel)) this.recordIcon(path, rel, icon, winners, SEED_T)
+			} else if (!sameIcon(this.iconSnapshots.get(path), icon)) {
+				this.recordIcon(path, rel, icon, winners)
+			}
+			this.iconSnapshots.set(path, icon)
+		}
+		for (const path of [...this.iconSnapshots.keys()]) {
+			if (local.has(path)) continue
+			this.iconSnapshots.delete(path)
+			if (this.app.vault.getAbstractFileByPath(path) && !this.deleted.has(path)) {
+				this.recordIcon(path, this.toRel(path), null, winners)
+			} else {
+				// Iconize vergisst das Icon, wenn die Datei verschwindet. Kommt sie wieder (etwa weil
+				// Git sie ersetzt hat), soll auch das Icon wiederkommen.
+				this.iconApplied.delete(path)
+			}
+		}
+	}
+
+	applyIcons(iz, winners) {
+		const data = iz.getData()
+		let changed = false
+		for (const { path } of this.app.vault.getAllLoadedFiles()) {
+			const rel = this.toRel(path)
+			const w = rel === null ? null : winners.get(rel)
+			if (!w) continue
+			const key = `${w.t}|${w.device}`
+			if (this.iconApplied.get(path) === key) continue
+			this.iconApplied.set(path, key)
+
+			const wanted = w.icon ? { icon: w.icon, color: w.color ?? null } : null
+			if (sameIcon(wanted, readIcon(data[path]))) continue
+			if (wanted) {
+				data[path] = wanted.color ? { iconName: wanted.icon, iconColor: wanted.color } : wanted.icon
+				this.iconSnapshots.set(path, wanted)
+			} else {
+				delete data[path]
+				this.iconSnapshots.delete(path)
+			}
+			for (const el of this.rowsOf(path)) iz.api.removeIconInNode(el) // showIcons zeichnet neu
+			changed = true
+		}
+		return changed
+	}
+
+	/** Zeilen dieses Pfads in allen geöffneten Dateilisten. */
+	rowsOf(path) {
+		return this.app.workspace.getLeavesOfType('file-explorer')
+			.map(leaf => leaf.view?.fileItems?.[path]?.selfEl)
+			.filter(Boolean)
+	}
+
+	/** Zeichnet fehlende Icons; Iconize selbst tut das nur beim Start und beim Auswählen. */
+	showIcons(iz) {
+		for (const [path, icon] of this.iconSnapshots) {
+			for (const el of this.rowsOf(path)) {
+				if (el.querySelector('.iconize-icon')?.getAttribute('title') === icon.icon) continue
+				if (!this.canShow(iz, icon.icon)) continue
+				iz.api.removeIconInNode(el)
+				iz.api.util.dom.createIconNode(iz, path, icon.icon, { container: el, color: icon.color ?? undefined })
+			}
+		}
+	}
+
+	/** Emojis gehen immer, andere Icons nur, wenn ihr Icon-Paket auf diesem Gerät geladen ist. */
+	canShow(iz, name) {
+		if (!/^\w+$/.test(name)) return true
+		try { return !!iz.api.getIconByName(name) } catch { return false }
+	}
+
+	async writeOwnFile(orders, icons) {
+		const adapter = this.app.vault.adapter
+		const own = winners => Object.fromEntries([...winners]
+			.filter(([, w]) => w.device === this.device)
+			.map(([rel, { device, ...entry }]) => [rel, entry]))
+		const data = { format: FORMAT, folders: own(orders), icons: own(icons) }
+		const path = `${this.dir}/${this.device}.json`
+		if (!(await adapter.exists(this.dir))) await adapter.mkdir(this.dir)
+		await adapter.write(path, formatFile(data))
+		this.unsaved = false
+		const stat = await adapter.stat(path)
+		this.files.set(this.device, { mtime: stat.mtime, size: stat.size, data })
+	}
+
+	/** Macht Reihenfolge und Icons dieses Geräts zum gemeinsamen Stand aller Geräte. */
 	async publishAll() {
 		await this.tick()
-		const fp = this.getFlexplorer()
-		if (!fp || this.base === null) { new Notice(`Sortier-Sync: ${this.status}`); return 0 }
-		const winners = pickWinners([...this.files].map(([device, f]) => [device, f.data]))
-		let count = 0
-		for (const [path, settings] of Object.entries(fp.settings.items)) {
+		if (this.base === null) { new Notice(`Sortier-Sync: ${this.status}`); return }
+		const { fp } = this.getFlexplorer()
+		const { iz } = this.getIconize()
+		const orders = this.winners('folders')
+		const icons = this.winners('icons')
+		let folderCount = 0
+		let iconCount = 0
+
+		for (const [path, settings] of Object.entries(fp?.settings.items ?? {})) {
 			const rel = this.toRel(path)
 			if (!settings.customOrder || rel === null) continue
 			const state = this.stateOf(fp, path)
-			this.record(path, rel, state, winners)
+			this.record(path, rel, state, orders)
 			this.snapshots.set(path, state)
-			count++
+			folderCount++
 		}
-		await this.writeOwnFile(winners)
+		if (iz) {
+			for (const [path, { rel, icon }] of this.localIcons(iz)) {
+				this.recordIcon(path, rel, icon, icons)
+				this.iconSnapshots.set(path, icon)
+				iconCount++
+			}
+		}
+		await this.writeOwnFile(orders, icons)
 		this.lastChange = new Date()
-		this.status = 'Aktiv.'
-		new Notice(`Sortier-Sync: Reihenfolge von ${count} Ordnern gespeichert.`)
-		return count
+		new Notice(`Sortier-Sync: Reihenfolge von ${folderCount} Ordnern und ${iconCount} Icons gespeichert.`)
 	}
 }
 
@@ -344,9 +517,9 @@ class SyncSettingTab extends PluginSettingTab {
 
 		let armed = false
 		new Setting(containerEl)
-			.setName('Reihenfolge dieses Geräts für alle übernehmen')
-			.setDesc('Überschreibt die Reihenfolge auf allen anderen Geräten mit der von diesem Gerät. '
-				+ 'Nur einmal zum Start nötig, auf dem Gerät mit der richtigen Reihenfolge.')
+			.setName('Reihenfolge und Icons dieses Geräts für alle übernehmen')
+			.setDesc('Überschreibt Reihenfolge und Icons auf allen anderen Geräten mit denen von diesem Gerät. '
+				+ 'Nur einmal zum Start nötig, auf dem Gerät mit dem richtigen Stand.')
 			.addButton(b => b.setButtonText('Für alle übernehmen').onClick(async () => {
 				if (!armed) {
 					armed = true
@@ -360,4 +533,4 @@ class SyncSettingTab extends PluginSettingTab {
 }
 
 module.exports = SortierSync
-module.exports.logic = { isAutomatic, mergeOrder, pickWinners, parseFile, formatFile }
+module.exports.logic = { isAutomatic, mergeOrder, pickWinners, parseFile, formatFile, readIcon }
