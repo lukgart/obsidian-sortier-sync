@@ -1,0 +1,9 @@
+{
+	"id": "sortier-sync",
+	"name": "Sortier-Sync",
+	"version": "1.0.0",
+	"minAppVersion": "1.13.0",
+	"description": "Gleicht die eigene Datei-Reihenfolge aus Flexplorer über eine Datei im Git-Ordner zwischen mehreren Geräten ab.",
+	"author": "Lukas",
+	"isDesktopOnly": false
+}
