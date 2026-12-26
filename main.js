@@ -122,6 +122,7 @@ class SortierSync extends Plugin {
 			this.registerInterval(window.setInterval(() => {
 				if (!document.hidden) void this.tick()
 			}, POLL_MS))
+			void this.tick() // sofort: sonst gilt, was in den ersten Sekunden umsortiert wird, als alter Stand
 			// beim Verlassen der App sichern, beim Zurückkehren abholen
 			this.registerDomEvent(document, 'visibilitychange', () => void this.tick())
 		})

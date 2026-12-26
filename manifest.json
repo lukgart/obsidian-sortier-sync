@@ -1,7 +1,7 @@
 {
 	"id": "sortier-sync",
 	"name": "Sortier-Sync",
-	"version": "1.1.0",
+	"version": "1.1.1",
 	"minAppVersion": "1.13.0",
 	"description": "Gleicht die Datei-Reihenfolge aus Flexplorer und die Icons aus Iconize über den Git-Ordner zwischen mehreren Geräten ab.",
 	"author": "Lukas",
